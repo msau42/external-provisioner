@@ -1490,8 +1490,6 @@ func (ctrl *ProvisionController) provisionClaimOperation(ctx context.Context, cl
 	// Get SelectedNode
 	if nodeName, ok := getString(claim.Annotations, annSelectedNode, annAlphaSelectedNode); ok {
 		selectedNodeName = nodeName
-	} else {
-		logger.Info("No selected node annotation")
 	}
 
 	options := ProvisionOptions{
