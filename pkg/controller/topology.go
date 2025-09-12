@@ -17,7 +17,6 @@ limitations under the License.
 package controller
 
 import (
-	"errors"
 	"fmt"
 	"hash/fnv"
 	"maps"
@@ -107,76 +106,29 @@ func SupportsTopology(pluginCapabilities rpc.PluginCapabilitySet) bool {
 		utilfeature.DefaultFeatureGate.Enabled(features.Topology)
 }
 
-func topologyLookup(
+func topologyKeysLookup(
 	csiNodeLister storagelistersv1.CSINodeLister,
 	selectedNodeName string,
 	driverName string,
-	pvcNodeStore *InMemoryStore,
+	pvcNodeStore TopologyProvider,
 	pvcUID types.UID,
-	nodeLister corelisters.NodeLister,
-	strictTopology bool,
-	allowedTopologies []v1.TopologySelectorTerm,
-) ([]topologyTerm, *storagev1.CSINode, topologyTerm, error) {
-	var requisiteTerms []topologyTerm
-	var selectedCSINode *storagev1.CSINode
-	var selectedTopology topologyTerm
-	var err error
-	var topologyKeys []string
-	if len(selectedNodeName) > 0 {
-		selectedCSINode, err = getSelectedCSINode(csiNodeLister, selectedNodeName)
-		if err == nil {
-			topologyKeys = getTopologyKeys(selectedCSINode, driverName)
-		}
-		if len(topologyKeys) > 0 {
-			// Got keys from CSINode, update in memory cache.
-			pvcNodeStore.UpdateTopologyKeys(pvcUID, topologyKeys)
-		} else {
-			// The scheduler selected a node with no topology information.
-			// This can happen if:
-			//
-			// * the node driver is not deployed on all nodes.
-			// * the node driver is being restarted and has not re-registered yet. This should be
-			//   temporary and a retry should eventually succeed.
-			//
-			// Returning an error in provisioning will cause the scheduler to retry and potentially
-			// (but not guaranteed) pick a different node.
-			if err != nil {
-				klog.Warningf("failed to retrieve selectedCSINode, attempting to fetch topologyKeys from the in-memory cache as a fallback: %v", err)
-			}
-			// CSINode either failed or had no keys. Fallback to our cache.
-			topologyKeys, err = getTopologyKeysFromCache(pvcNodeStore, pvcUID)
-			if err != nil {
-				return nil, nil, nil, fmt.Errorf("no topology key found on CSINode %s: %w", selectedNodeName, err)
-			}
-		}
+) (topologyKeys []string, err error) {
 
-		var isMissingKey bool
-		var selectedNodeLabels map[string]string
-		selectedTopology, selectedNodeLabels, isMissingKey = getTopologyFromNodeName(selectedNodeName, topologyKeys, nodeLister, pvcUID, pvcNodeStore)
-		if isMissingKey {
-			return nil, nil, nil, fmt.Errorf("topology labels from selected node %v does not match topology keys from CSINode %v", selectedNodeLabels, topologyKeys)
+	selectedCSINode, err := getSelectedCSINode(csiNodeLister, selectedNodeName)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("failed to get selected CSINode %s: %w", selectedNodeName, err)
+	} else if apierrors.IsNotFound(err) {
+		// Fallback to our cache.
+		topologyKeys, err = getTopologyKeysFromCache(pvcNodeStore, pvcUID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get topology key from cache for PVC uid %s: %w", pvcUID, err)
 		}
-
-		if strictTopology {
-			// Make sure that selected node topology is in allowed topologies list
-			if len(allowedTopologies) != 0 {
-				allowedTopologiesFlatten := flatten(allowedTopologies)
-				found := false
-				for _, t := range allowedTopologiesFlatten {
-					if t.subset(selectedTopology) {
-						found = true
-						break
-					}
-				}
-				if !found {
-					return nil, nil, nil, fmt.Errorf("selected node '%q' topology '%v' is not in allowed topologies: %v", selectedNodeName, selectedTopology, allowedTopologiesFlatten)
-				}
-			}
-			// Only pass topology of selected node.
-			requisiteTerms = append(requisiteTerms, selectedTopology)
-		}
+	} else {
+		topologyKeys = getTopologyKeys(selectedCSINode, driverName)
+		// Update cache.
+		pvcNodeStore.UpdateTopologyKeys(pvcUID, topologyKeys)
 	}
-	return requisiteTerms, selectedCSINode, selectedTopology, nil
+	return topologyKeys, nil
 }
 
 // GenerateAccessibilityRequirements returns the CSI TopologyRequirement
@@ -223,20 +175,59 @@ func GenerateAccessibilityRequirements(
 	immediateTopology bool,
 	csiNodeLister storagelistersv1.CSINodeLister,
 	nodeLister corelisters.NodeLister,
-	pvcNodeStore *InMemoryStore) (*csi.TopologyRequirement, error) {
+	pvcNodeStore TopologyProvider) (*csi.TopologyRequirement, error) {
 	requirement := &csi.TopologyRequirement{}
 
 	var (
-		selectedCSINode  *storagev1.CSINode
-		selectedTopology topologyTerm
-		requisiteTerms   []topologyTerm
-		err              error
+		selectedTopology   topologyTerm
+		requisiteTerms     []topologyTerm
+		topologyKeys 	   []string
+		selectedNodeLabels map[string]string
+		err                error
 	)
 
-	// 1. Get CSINode for the selected node
-	requisiteTerms, selectedCSINode, selectedTopology, err = topologyLookup(csiNodeLister, selectedNodeName, driverName, pvcNodeStore, pvcUID, nodeLister, strictTopology, allowedTopologies)
-	if err != nil {
-		return nil, err
+	// 1. Get topology keys for the selected node
+	if len(selectedNodeName) > 0 {
+		topologyKeys, err = topologyKeysLookup(csiNodeLister, selectedNodeName, driverName, pvcNodeStore, pvcUID)
+		if err != nil {
+			return nil, err
+		}
+		if len(topologyKeys) == 0 {
+			// The scheduler selected a node with no topology information.
+			// This can happen if:
+			//
+			// * the node driver is not deployed on all nodes.
+			// * the node driver is being restarted and has not re-registered yet. This should be
+			//   temporary and a retry should eventually succeed.
+			//
+			// Returning an error in provisioning will cause the scheduler to retry and potentially
+			// (but not guaranteed) pick a different node.
+			return nil, fmt.Errorf("no topology key found for node %s", selectedNodeName)
+		}
+		var isMissingKey bool
+		selectedTopology, selectedNodeLabels, isMissingKey = getTopologyFromNodeName(selectedNodeName, topologyKeys, nodeLister, pvcUID, pvcNodeStore)
+		if isMissingKey {
+			return nil, fmt.Errorf("topology labels from selected node %v does not match topology keys from CSINode %v", selectedNodeLabels, topologyKeys)
+		}
+
+		if strictTopology {
+			// Make sure that selected node topology is in allowed topologies list
+			if len(allowedTopologies) != 0 {
+				allowedTopologiesFlatten := flatten(allowedTopologies)
+				found := false
+				for _, t := range allowedTopologiesFlatten {
+					if t.subset(selectedTopology) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return nil, fmt.Errorf("selected node '%q' topology '%v' is not in allowed topologies: %v", selectedNodeName, selectedTopology, allowedTopologiesFlatten)
+				}
+			}
+			// Only pass topology of selected node.
+			requisiteTerms = append(requisiteTerms, selectedTopology)
+		}
 	}
 
 	// 2. Generate CSI Requisite Terms
@@ -253,7 +244,7 @@ func GenerateAccessibilityRequirements(
 			}
 
 			// Aggregate existing topologies in nodes across the entire cluster.
-			requisiteTerms, err = aggregateTopologies(driverName, selectedCSINode, csiNodeLister, nodeLister, pvcUID, pvcNodeStore)
+			requisiteTerms, err = aggregateTopologies(driverName, selectedNodeName, topologyKeys, csiNodeLister, nodeLister, pvcUID, pvcNodeStore)
 			if err != nil {
 				return nil, err
 			}
@@ -280,7 +271,7 @@ func GenerateAccessibilityRequirements(
 
 	// 3. Generate CSI Preferred Terms
 	var preferredTerms []topologyTerm
-	if selectedCSINode == nil {
+	if len(selectedNodeName) == 0 {
 		// Immediate binding, we fallback to statefulset spreading hash for backwards compatibility.
 
 		// Ensure even spreading of StatefulSet volumes by sorting
@@ -337,15 +328,16 @@ func getSelectedCSINode(
 // match the driver's topology keys.
 func aggregateTopologies(
 	driverName string,
-	selectedCSINode *storagev1.CSINode,
+	selectedNodeName string,
+	selectedNodeTopologyKeys []string,
 	csiNodeLister storagelistersv1.CSINodeLister,
 	nodeLister corelisters.NodeLister,
 	pvcKeyForStore types.UID,
-	pvcNodeStore *InMemoryStore) ([]topologyTerm, error) {
+	pvcNodeStore TopologyProvider) ([]topologyTerm, error) {
 	// 1. Determine topologyKeys to use for aggregation
 	var topologyKeys []string
 	var err error
-	if selectedCSINode == nil {
+	if len(selectedNodeName) == 0 {
 		// Immediate binding
 		csiNodes, err := csiNodeLister.List(labels.Everything())
 		if err != nil {
@@ -381,7 +373,7 @@ func aggregateTopologies(
 		}
 	} else {
 		// Delayed binding; use topology key from selected node
-		topologyKeys = getTopologyKeys(selectedCSINode, driverName)
+		topologyKeys = selectedNodeTopologyKeys
 		if len(topologyKeys) == 0 {
 			// The scheduler selected a node with no topology information.
 			// This can happen if:
@@ -392,13 +384,7 @@ func aggregateTopologies(
 			//
 			// Returning an error in provisioning will cause the scheduler to retry and potentially
 			// (but not guaranteed) pick a different node.
-			topologyKeys, err = getTopologyKeysFromCache(pvcNodeStore, pvcKeyForStore)
-			if err != nil || len(topologyKeys) == 0 {
-				if err != nil {
-					klog.Warningf("no topology key found in the in memory cache for CSINode %s: %v", selectedCSINode.Name, err)
-				}
-				return nil, fmt.Errorf("no topology key found on CSINode %s", selectedCSINode.Name)
-			}
+			return nil, fmt.Errorf("no topology key found on CSINode %s", selectedNodeName)
 		}
 
 		// Even though selectedNode is set, we still need to aggregate topology values across
@@ -506,24 +492,24 @@ func flatten(allowedTopologies []v1.TopologySelectorTerm) []topologyTerm {
 	return finalTerms
 }
 
-func getTopologyKeysFromCache(pvcNodeStore *InMemoryStore, pvcKey types.UID) ([]string, error) {
+func getTopologyKeysFromCache(pvcNodeStore TopologyProvider, pvcKey types.UID) ([]string, error) {
 	cacheInfo, err := pvcNodeStore.GetByPvcUID(pvcKey)
 	if err != nil {
 		return nil, err
 	}
 	if len(cacheInfo.TopologyKeys) == 0 {
-		return nil, errors.New("")
+		return nil, nil
 	}
 	return cacheInfo.TopologyKeys, nil
 }
 
-func getNodeLabelsFromCache(pvcNodeStore *InMemoryStore, pvcKey types.UID) (map[string]string, error) {
+func getNodeLabelsFromCache(pvcNodeStore TopologyProvider, pvcKey types.UID) (map[string]string, error) {
 	cacheInfo, err := pvcNodeStore.GetByPvcUID(pvcKey)
 	if err != nil {
 		return nil, err
 	}
 	if len(cacheInfo.NodeLabels) == 0 {
-		return nil, errors.New("")
+		return nil, nil
 	}
 	return cacheInfo.NodeLabels, nil
 }
@@ -550,7 +536,7 @@ func extractTopologyTerm(labels map[string]string, topologyKeys []string) (topol
 	return term, labels, false // isMissingKey = false
 }
 
-func getTopologyFromNodeName(nodeName string, topologyKeys []string, nodeLister corelisters.NodeLister, pvcKeyForStore types.UID, pvcNodeStore *InMemoryStore) (term topologyTerm, selectedNodeLabels map[string]string, isMissingKey bool) {
+func getTopologyFromNodeName(nodeName string, topologyKeys []string, nodeLister corelisters.NodeLister, pvcKeyForStore types.UID, pvcNodeStore TopologyProvider) (term topologyTerm, selectedNodeLabels map[string]string, isMissingKey bool) {
 	// Get Node Here
 	if nodeLister != nil {
 		node, err := nodeLister.Get(nodeName)
@@ -558,7 +544,7 @@ func getTopologyFromNodeName(nodeName string, topologyKeys []string, nodeLister 
 			if apierrors.IsNotFound(err) {
 				// Read from the cache
 				nodeLabels, err := getNodeLabelsFromCache(pvcNodeStore, pvcKeyForStore)
-				if err != nil {
+				if err != nil || len(nodeLabels) == 0 {
 					klog.Warningf("no node labels for node %s found in memory cache", nodeName)
 					return nil, nil, true
 				}
